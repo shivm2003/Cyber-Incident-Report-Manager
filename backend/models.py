@@ -60,6 +60,7 @@ class ImpactReport(Base):
     breach_method = Column(String, nullable=True)
     debug_prompt = Column(String, nullable=True)
     debug_response = Column(String, nullable=True)
+    brief_data = Column(JSON, nullable=True) # Full Threat Intel Brief structured data matching SBI template
     
     published = Column(Integer, default=0) # 1 if published, 0 otherwise
     created_at = Column(DateTime, default=datetime.datetime.utcnow)

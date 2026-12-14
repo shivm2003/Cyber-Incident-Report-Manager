@@ -985,10 +985,20 @@ def generate_single_cve_pdf(cve):
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
 
     mitre_report = None
+    raw_dict = {}
     try:
-        if cve.raw_data and "cveMetadata" in cve.raw_data:
+        raw_input = getattr(cve, 'raw_data', None)
+        if isinstance(raw_input, str):
+            try:
+                raw_dict = json.loads(raw_input)
+            except Exception:
+                raw_dict = {}
+        elif isinstance(raw_input, dict):
+            raw_dict = raw_input
+
+        if isinstance(raw_dict, dict) and "cveMetadata" in raw_dict:
             from Cve_parser import CVEParser
-            parser = CVEParser(json.dumps(cve.raw_data))
+            parser = CVEParser(json.dumps(raw_dict))
             mitre_report = parser.generate_report()
             if 'affected' in mitre_report and 'products' in mitre_report['affected']:
                 mitre_report['affected']['products'] = [dataclasses.asdict(p) for p in mitre_report['affected']['products']]
@@ -1044,7 +1054,7 @@ def generate_single_cve_pdf(cve):
     cvss_score = str(cve.cvss_score or "N/A")
     if cvss_score != "N/A": cvss_score += " / 10"
     
-    cvss_vector = cve.raw_data.get("metrics", {}).get("cvssMetricV31", [{}])[0].get("cvssData", {}).get("vectorString", "Unknown") if cve.raw_data else "Unknown"
+    cvss_vector = raw_dict.get("metrics", {}).get("cvssMetricV31", [{}])[0].get("cvssData", {}).get("vectorString", "Unknown") if raw_dict else "Unknown"
     if cvss_vector == "Unknown" and mitre_report:
         cvss_vector = mitre_report.get("scoring", {}).get("cvss_vector", "Unknown") or "Unknown"
         

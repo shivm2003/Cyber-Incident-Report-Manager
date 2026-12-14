@@ -20,6 +20,7 @@ import RadarProximityView from './components/RadarProximityView';
 import TechnologyInventoryUI from './components/TechnologyInventoryUI';
 import ManualReviewQueueUI from './components/ManualReviewQueueUI';
 import CompanyProfileModal from './components/CompanyProfileModal';
+import AIImpactModeModal from './components/AIImpactModeModal';
 
 // Page Imports
 import Dashboard from './pages/Dashboard';
@@ -63,6 +64,8 @@ function App() {
   const [companyImpactIncidents, setCompanyImpactIncidents] = useState([]);
   const [companyScanning, setCompanyScanning] = useState(false);
   const [selectedRawIncident, setSelectedRawIncident] = useState(null);
+  const [selectedImpactIncident, setSelectedImpactIncident] = useState(null);
+  const [showImpactModeModal, setShowImpactModeModal] = useState(false);
   // Real-time progress tracking for company impact scan
   const [scanProgress, setScanProgress] = useState({
     total: 0,
@@ -414,9 +417,15 @@ function App() {
     setCurrentGeneratedReportId(null);
   };
 
-  const handleGenerateImpact = async (incidentId) => {
+  const handleGenerateImpact = (incidentId) => {
+    const currentIncident = incidents.find(inc => inc.id === incidentId);
+    if (!currentIncident) return;
+    setSelectedImpactIncident(currentIncident);
+    setShowImpactModeModal(true);
+  };
+
+  const handleRunLocalImpact = async (incidentId) => {
     setGeneratingReport(incidentId);
-    
     const currentIncident = incidents.find(inc => inc.id === incidentId);
     setWorkflowData({ incident: currentIncident, status: 'processing' });
     setShowAiWorkflow(true);
@@ -434,6 +443,12 @@ function App() {
     } finally {
       setGeneratingReport(null);
     }
+  };
+
+  const handleOnlineReportGenerated = (newReport) => {
+    setReports([newReport, ...reports]);
+    setActiveReport(newReport);
+    setView('impact');
   };
 
   const handleRegenerateSummary = async (incidentId) => {
@@ -1063,6 +1078,18 @@ function App() {
           )}
         </main >
       </div>
+
+      {showImpactModeModal && selectedImpactIncident && (
+        <AIImpactModeModal
+          incident={selectedImpactIncident}
+          onClose={() => {
+            setShowImpactModeModal(false);
+            setSelectedImpactIncident(null);
+          }}
+          onRunLocal={handleRunLocalImpact}
+          onReportGenerated={handleOnlineReportGenerated}
+        />
+      )}
 
       {showAiWorkflow && (
         <AIWorkflowModal

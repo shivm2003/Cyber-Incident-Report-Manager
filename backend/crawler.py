@@ -1,4 +1,4 @@
- import requests
+import requests
 try:
     from bs4 import BeautifulSoup
 except ImportError:
@@ -12,6 +12,11 @@ def fetch_article_content(url: str) -> str:
     """
     if not url or not url.startswith('http'):
         return ""
+
+    # Some feeds escape dots in URLs (for example, ``https://www\\.example.com``).
+    # A backslash is not valid in a hostname and requests otherwise passes it
+    # through to DNS, where resolution fails.
+    url = url.replace('\\.', '.')
         
     headers = {
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',

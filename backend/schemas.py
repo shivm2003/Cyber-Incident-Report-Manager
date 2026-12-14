@@ -56,6 +56,7 @@ class ImpactReportBase(BaseModel):
     data_classification: str | None = None
     attack_type: str | None = None
     breach_method: str | None = None
+    brief_data: dict | list | None = None
     _debug_prompt: str | None = None
     _debug_response: str | None = None
     published: int = 0

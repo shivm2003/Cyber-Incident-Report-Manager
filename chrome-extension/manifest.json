@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Cyber Incident AI Threat Brief Bridge",
+  "version": "1.2.0",
+  "description": "Automates ChatGPT Threat Intelligence Brief generation and exports to local database with zero manual intervention.",
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "storage",
+    "clipboardWrite",
+    "clipboardRead"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://*.chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://*.openai.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://*.chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://*.openai.com/*",
+    "http://localhost:8000/*",
+    "http://127.0.0.1:8000/*"
+  ]
+}

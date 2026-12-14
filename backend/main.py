@@ -1,7 +1,7 @@
 import os
 from dotenv import load_dotenv
 load_dotenv()
-from fastapi import FastAPI, Depends, BackgroundTasks, Response, UploadFile, File, Form
+from fastapi import FastAPI, Depends, BackgroundTasks, Response, UploadFile, File, Form, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
@@ -15,7 +15,10 @@ from collectors.nvd_api_collector import fetch_nvd_india_incidents, fetch_single
 from analyzer import classify_attack
 import reporting
 import datetime
+import json
+import tempfile
 from typing import List
+from pydantic import BaseModel
 
 # --- DATABASE INITIALIZATION ---
 # models.Base.metadata.create_all(bind=engine)
@@ -373,11 +376,21 @@ def get_cves(
 @app.get("/api/cves/audit")
 def get_cve_audit(db: Session = Depends(get_db)):
     """Groups Advanced Intelligence pulls into sessions for auditing."""
-    # We want sessions where pull_type is set (Manual, Advanced, etc.)
-    cves = db.query(models.CVE).filter(models.CVE.pull_type != None).all()
+    # Fast query using specific columns and indexed limit
+    recent_cves = db.query(
+        models.CVE.id,
+        models.CVE.cve_id,
+        models.CVE.company_name,
+        models.CVE.ai_summary,
+        models.CVE.description,
+        models.CVE.search_session_id,
+        models.CVE.pull_type,
+        models.CVE.pull_params,
+        models.CVE.created_at
+    ).filter(models.CVE.pull_type != None).order_by(models.CVE.created_at.desc()).limit(2000).all()
     
     sessions = {}
-    for cve in cves:
+    for cve in recent_cves:
         sid = cve.search_session_id or "untracked"
         if sid not in sessions:
             sessions[sid] = {
@@ -686,22 +699,131 @@ def download_report(format: str, is_india: bool = False, db: Session = Depends(g
     
     return {"error": "Invalid format"}
 
-@app.get("/api/cve/by-cve-id/{cve_id_str}/report")
-def get_cve_report_by_name(cve_id_str: str, db: Session = Depends(get_db)):
-    cve = db.query(models.CVE).filter(models.CVE.cve_id == cve_id_str).first()
-    if not cve:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=404, detail="CVE not found")
-    
-    from reporting import generate_single_cve_pdf
+@app.post("/api/cve/download-pdf")
+def download_cve_report_pdf(payload: dict = Body(...), db: Session = Depends(get_db)):
+    """Generates and downloads a single CVE PDF directly from report or raw JSON."""
+    from fastapi import HTTPException
+    import json
     import os
+    import requests
+    from reporting import generate_single_cve_pdf
+
+    clean_id = (payload.get("cve_id") or "").strip().upper()
+    cve = None
+    if clean_id:
+        cve = db.query(models.CVE).filter(models.CVE.cve_id == clean_id).first()
+
+    raw_data_input = payload.get("raw_data")
+    if not cve and raw_data_input:
+        try:
+            from Cve_parser import CVEParser
+            parser = CVEParser(json.dumps(raw_data_input))
+            rep = parser.generate_report()
+            cid = clean_id or rep.get("metadata", {}).get("cve_id", "CVE-REPORT")
+            cve = models.CVE(
+                cve_id=cid,
+                description=rep.get("vulnerability", {}).get("description", ""),
+                cvss_score=str(rep.get("scoring", {}).get("cvss_score")) if rep.get("scoring", {}).get("cvss_score") else None,
+                severity=rep.get("scoring", {}).get("cvss_severity", "").capitalize() if rep.get("scoring", {}).get("cvss_severity") else None,
+                pull_type="MITRE Extractor",
+                raw_data=raw_data_input
+            )
+            db.add(cve)
+            db.commit()
+            db.refresh(cve)
+        except Exception as e:
+            print(f"Error creating CVE from raw_data: {e}")
+
+    report_input = payload.get("report")
+    if not cve and report_input:
+        rep = report_input
+        cid = clean_id or rep.get("metadata", {}).get("cve_id", "CVE-REPORT")
+        cve = models.CVE(
+            cve_id=cid,
+            description=rep.get("vulnerability", {}).get("description", ""),
+            cvss_score=str(rep.get("scoring", {}).get("cvss_score")) if rep.get("scoring", {}).get("cvss_score") else None,
+            severity=rep.get("scoring", {}).get("cvss_severity", "").capitalize() if rep.get("scoring", {}).get("cvss_severity") else None,
+            pull_type="MITRE Extractor",
+            raw_data=rep
+        )
+
+    if not cve and clean_id:
+        try:
+            m_res = requests.get(f"https://cveawg.mitre.org/api/cve/{clean_id}", timeout=10)
+            if m_res.status_code == 200:
+                mitre_data = m_res.json()
+                from Cve_parser import CVEParser
+                parser = CVEParser(json.dumps(mitre_data))
+                rep = parser.generate_report()
+                cve = models.CVE(
+                    cve_id=clean_id,
+                    description=rep["vulnerability"]["description"],
+                    cvss_score=str(rep["scoring"]["cvss_score"]) if rep["scoring"]["cvss_score"] else None,
+                    severity=rep["scoring"]["cvss_severity"].capitalize() if rep["scoring"]["cvss_severity"] else None,
+                    pull_type="MITRE Extractor",
+                    raw_data=mitre_data
+                )
+                db.add(cve)
+                db.commit()
+                db.refresh(cve)
+        except Exception:
+            pass
+
+    if not cve:
+        raise HTTPException(status_code=404, detail="CVE data could not be resolved to generate PDF.")
+
     try:
         pdf_path = generate_single_cve_pdf(cve)
         if os.path.exists(pdf_path):
-            return FileResponse(pdf_path, filename=f"{cve_id_str}_Report.pdf", media_type="application/pdf")
+            filename = f"{cve.cve_id or 'CVE'}_Report.pdf"
+            return FileResponse(pdf_path, filename=filename, media_type="application/pdf")
         raise HTTPException(status_code=500, detail="Failed to generate PDF")
     except Exception as e:
-        from fastapi import HTTPException
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/cve/by-cve-id/{cve_id_str}/report")
+def get_cve_report_by_name(cve_id_str: str, db: Session = Depends(get_db)):
+    """Downloads a single high-fidelity CVE PDF report, auto-fetching from MITRE if not in DB."""
+    from fastapi import HTTPException
+    import os
+    import json
+    import requests
+    from reporting import generate_single_cve_pdf
+
+    clean_id = cve_id_str.strip().upper()
+    cve = db.query(models.CVE).filter(models.CVE.cve_id == clean_id).first()
+    if not cve:
+        # Fallback to MITRE lookup
+        try:
+            m_res = requests.get(f"https://cveawg.mitre.org/api/cve/{clean_id}", timeout=10)
+            if m_res.status_code == 200:
+                mitre_data = m_res.json()
+                from Cve_parser import CVEParser
+                parser = CVEParser(json.dumps(mitre_data))
+                report = parser.generate_report()
+                cve = models.CVE(
+                    cve_id=clean_id,
+                    description=report["vulnerability"]["description"],
+                    cvss_score=str(report["scoring"]["cvss_score"]) if report["scoring"]["cvss_score"] else None,
+                    severity=report["scoring"]["cvss_severity"].capitalize() if report["scoring"]["cvss_severity"] else None,
+                    pull_type="MITRE Extractor",
+                    raw_data=mitre_data
+                )
+                db.add(cve)
+                db.commit()
+                db.refresh(cve)
+        except Exception as e:
+            print(f"[!] Could not fetch {clean_id} from MITRE: {e}")
+
+    if not cve:
+        raise HTTPException(status_code=404, detail=f"CVE {cve_id_str} not found in database or on MITRE")
+    
+    try:
+        pdf_path = generate_single_cve_pdf(cve)
+        if os.path.exists(pdf_path):
+            return FileResponse(pdf_path, filename=f"{clean_id}_Report.pdf", media_type="application/pdf")
+        raise HTTPException(status_code=500, detail="Failed to generate PDF")
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 def run_company_impact_scan(db: Session, full_scan: bool = False, engine: str = 'all'):
@@ -1156,7 +1278,249 @@ def analyze_incident_impact(incident_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(report)
     report.incident = incident
+
+    # Update automation session status
+    if incident_id in AUTOMATION_SESSIONS:
+        AUTOMATION_SESSIONS[incident_id]["status"] = "completed"
+        AUTOMATION_SESSIONS[incident_id]["step"] = "Threat Intelligence Brief successfully generated"
+        AUTOMATION_SESSIONS[incident_id]["report_id"] = report.id
+
     return report
+
+AUTOMATION_SESSIONS = {}  # {incident_id: {"status": str, "prompt": str, "title": str, "report_id": int, "step": str, "error": str}}
+
+@app.post("/api/incidents/{incident_id}/online-brief/prepare")
+def prepare_online_brief_prompt(incident_id: int, db: Session = Depends(get_db)):
+    """Prepares the comprehensive master prompt for ChatGPT.
+    Crawls source article if not yet crawled, and initializes automation session.
+    """
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=404, detail="Incident not found")
+
+    # Automatically crawl source link if not yet crawled
+    if incident.link and not incident.crawled_content:
+        try:
+            from crawler import fetch_article_content
+            crawled = fetch_article_content(incident.link)
+            if crawled:
+                incident.crawled_content = crawled
+                db.commit()
+                db.refresh(incident)
+        except Exception as e:
+            print(f"[-] Auto-crawling failed: {e}")
+
+    import threat_brief
+    prompt = threat_brief.build_chatgpt_prompt(
+        incident_title=incident.title,
+        incident_description=incident.description or "",
+        crawled_content=incident.crawled_content or "",
+        source_link=incident.link or ""
+    )
+
+    session_data = {
+        "status": "ready",
+        "step": "Prompt generated, waiting for ChatGPT browser connection",
+        "prompt": prompt,
+        "title": incident.title,
+        "link": incident.link,
+        "report_id": None,
+        "error": None
+    }
+    AUTOMATION_SESSIONS[incident_id] = session_data
+
+    return {
+        "incident_id": incident.id,
+        "title": incident.title,
+        "link": incident.link,
+        "has_crawled_content": bool(incident.crawled_content),
+        "crawled_preview": (incident.crawled_content[:400] + "...") if incident.crawled_content else (incident.description or ""),
+        "prompt": prompt,
+        "chatgpt_url": f"https://chatgpt.com/?incident_id={incident.id}&auto=true#incident_id={incident.id}&auto=true"
+    }
+
+@app.get("/api/online-brief/active-session")
+def get_latest_active_session():
+    """Returns the most recent active session for the extension if URL hash is missing or wiped."""
+    for inc_id, sess in reversed(list(AUTOMATION_SESSIONS.items())):
+        if sess.get("status") in ["ready", "processing"]:
+            return {
+                "active": True,
+                "incident_id": inc_id,
+                **sess
+            }
+    return {"active": False, "incident_id": None}
+
+@app.get("/api/incidents/{incident_id}/online-brief/session")
+def get_online_brief_session(incident_id: int):
+    """Retrieves the active prompt and session for browser automation."""
+    if incident_id not in AUTOMATION_SESSIONS:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=404, detail="Automation session not found. Please click 'Online LLM' first.")
+    return AUTOMATION_SESSIONS[incident_id]
+
+class SessionStatusUpdate(BaseModel):
+    step: str
+    status: str | None = None
+    error: str | None = None
+
+@app.post("/api/incidents/{incident_id}/online-brief/session-status")
+def update_online_brief_session_status(incident_id: int, payload: SessionStatusUpdate):
+    """Updates real-time progress from browser automation."""
+    if incident_id not in AUTOMATION_SESSIONS:
+        AUTOMATION_SESSIONS[incident_id] = {}
+    AUTOMATION_SESSIONS[incident_id]["step"] = payload.step
+    if payload.status:
+        AUTOMATION_SESSIONS[incident_id]["status"] = payload.status
+    if payload.error:
+        AUTOMATION_SESSIONS[incident_id]["error"] = payload.error
+    return {"status": "ok"}
+
+@app.post("/api/incidents/{incident_id}/online-brief/run-browser")
+async def run_browser_automation(incident_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """Launches real Chrome browser automation using undetected_chromedriver.
+    Types the prompt with native keyboard events that ProseMirror always accepts.
+    Runs in background thread so the API returns immediately.
+    """
+    from fastapi import HTTPException
+
+    if incident_id not in AUTOMATION_SESSIONS:
+        raise HTTPException(status_code=400, detail="Please click 'Online LLM' first to prepare the prompt.")
+
+    session = AUTOMATION_SESSIONS[incident_id]
+    prompt = session.get("prompt")
+    title = session.get("title", f"Incident #{incident_id}")
+
+    if not prompt:
+        raise HTTPException(status_code=400, detail="No prompt found in session. Re-click 'Online LLM'.")
+
+    # Mark as processing
+    AUTOMATION_SESSIONS[incident_id]["status"] = "processing"
+    AUTOMATION_SESSIONS[incident_id]["step"] = "Launching Chrome browser for ChatGPT..."
+
+    def _run_in_background():
+        try:
+            import chatgpt_browser
+            import importlib
+            importlib.reload(chatgpt_browser)
+            chatgpt_browser.run_chatgpt_for_incident(
+                incident_id=incident_id,
+                prompt=prompt,
+                title=title,
+                api_base="http://localhost:8000/api",
+            )
+        except Exception as e:
+            print(f"[-] Browser automation error: {e}")
+            AUTOMATION_SESSIONS[incident_id]["status"] = "failed"
+            AUTOMATION_SESSIONS[incident_id]["step"] = f"Error: {str(e)}"
+            AUTOMATION_SESSIONS[incident_id]["error"] = str(e)
+
+    import threading
+    t = threading.Thread(target=_run_in_background, daemon=True)
+    t.start()
+
+    return {
+        "status": "started",
+        "message": "Browser automation launched in background. Poll /status for progress."
+    }
+
+@app.get("/api/incidents/{incident_id}/online-brief/status")
+def get_online_brief_status(incident_id: int, db: Session = Depends(get_db)):
+    """Polled by frontend to check if automated brief has finished generation."""
+    session = AUTOMATION_SESSIONS.get(incident_id, {"status": "none", "step": "idle", "report_id": None})
+    if not session.get("report_id"):
+        recent_report = db.query(models.ImpactReport).filter(
+            models.ImpactReport.incident_id == incident_id,
+            models.ImpactReport.brief_data != None
+        ).order_by(models.ImpactReport.created_at.desc()).first()
+        if recent_report:
+            session["status"] = "completed"
+            session["report_id"] = recent_report.id
+            session["step"] = "Report successfully saved to database"
+    return session
+
+class OnlineBriefImportPayload(BaseModel):
+    raw_response: str | None = None
+    brief_data: dict | None = None
+
+@app.post("/api/incidents/{incident_id}/online-brief/import", response_model=schemas.ImpactReport)
+def import_online_brief(incident_id: int, payload: OnlineBriefImportPayload, db: Session = Depends(get_db)):
+    """Imports parsed ChatGPT response into local database and builds Threat Intel Brief."""
+    incident = db.query(models.Incident).filter(models.Incident.id == incident_id).first()
+    if not incident:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=404, detail="Incident not found")
+
+    import threat_brief
+    brief = None
+    if payload.brief_data:
+        brief = threat_brief._normalize_brief(payload.brief_data)
+    elif payload.raw_response:
+        try:
+            brief = threat_brief.parse_and_validate_brief(payload.raw_response)
+        except Exception as e:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=400, detail=f"Failed to parse ChatGPT JSON output: {str(e)}")
+    else:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail="Either raw_response or brief_data must be provided.")
+
+    im = brief.get("impact_matrix", {})
+    proc = brief.get("breach_process", [])
+    timeline_str = json.dumps(proc) if isinstance(proc, list) else str(proc)
+
+    report = models.ImpactReport(
+        incident_id=incident_id,
+        incident_title=brief.get("incident_title", incident.title),
+        official_report=brief.get("official_report", "Threat Intelligence Brief compiled."),
+        breach_process=timeline_str,
+        affected_customers=brief.get("affected_customers", "Scope assessment ongoing"),
+        technical_analysis=brief.get("technical_analysis", "Reviewing technical indicators."),
+        attack_type=brief.get("attack_type", "Data Breach"),
+        breach_method=brief.get("modus_operandi", "Under forensic investigation"),
+        data_involved=brief.get("data_involved", "Customer records"),
+        data_classification=brief.get("data_classification", "Confidential"),
+        root_cause=brief.get("root_cause", "Under investigation"),
+        business_impact=im.get("business_impact", "Business operations maintained"),
+        operational_impact=im.get("operational_impact", "Internal systems auditing in progress"),
+        financial_impact=im.get("financial_impact", "Financial and regulatory review ongoing"),
+        brief_data=brief,
+        debug_prompt="Online LLM / ChatGPT Brief Ingestion",
+        debug_response=payload.raw_response or json.dumps(brief),
+        published=0
+    )
+    db.add(report)
+
+    # Save MITRE mappings if present
+    try:
+        mitre_list = brief.get("mitre_mappings", [])
+        for m in mitre_list:
+            techniques = m.get("techniques", "")
+            mapping = models.MitreMapping(
+                incident_id=incident_id,
+                tactic="Hypothetical Defense",
+                technique_id="TBD",
+                technique_name=techniques or "MITRE Mapping",
+                confidence=85,
+                analysis_justification=f"Hypothesis: {m.get('hypothesis', '')}. Detection: {m.get('detection_focus', '')}"
+            )
+            db.add(mapping)
+    except Exception as e:
+        print(f"[*] MITRE mapping error during brief import: {e}")
+
+    db.commit()
+    db.refresh(report)
+    report.incident = incident
+
+    # Update automation session status
+    if incident_id in AUTOMATION_SESSIONS:
+        AUTOMATION_SESSIONS[incident_id]["status"] = "completed"
+        AUTOMATION_SESSIONS[incident_id]["step"] = "Threat Intelligence Brief successfully generated"
+        AUTOMATION_SESSIONS[incident_id]["report_id"] = report.id
+
+    return report
+
 
 @app.get("/api/reports", response_model=list[schemas.ImpactReport])
 def get_all_reports(db: Session = Depends(get_db)):
@@ -1359,6 +1723,18 @@ def download_single_report(id: int, format: str, include_forensic: bool = False,
     if include_forensic and report.incident and report.incident.full_analysis:
         forensic_content = report.incident.full_analysis
     
+    # Check if this report has rich Threat Intel Brief data
+    if report.brief_data:
+        import threat_brief
+        if format.lower() == "pdf":
+            file_path = os.path.join(tempfile.gettempdir(), f"Threat_Intel_Brief_{id}.pdf")
+            threat_brief.generate_threat_intel_pdf(report.brief_data, file_path)
+            return FileResponse(file_path, filename=f"Threat_Intel_Brief_{id}.pdf", media_type="application/pdf")
+        elif format.lower() in ["word", "docx"]:
+            file_path = os.path.join(tempfile.gettempdir(), f"Threat_Intel_Brief_{id}.docx")
+            threat_brief.generate_threat_intel_docx(report.brief_data, file_path)
+            return FileResponse(file_path, filename=f"Threat_Intel_Brief_{id}.docx", media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
     if format.lower() == "pdf":
         file_path = reporting.generate_single_impact_pdf(report, mitre_mappings, forensic_content=forensic_content)
         return FileResponse(file_path, filename=f"AI_Impact_Report_{id}.pdf", media_type="application/pdf")
@@ -1368,10 +1744,11 @@ def download_single_report(id: int, format: str, include_forensic: bool = False,
     
     return {"error": "Invalid format. Use 'pdf' or 'word'."}
 
+@app.get("/api/reports/by-incident/{incident_id}/download/{format}")
 @app.get("/api/reports/by-incident/{incident_id}/download/pdf")
-def download_report_by_incident(incident_id: int, include_forensic: bool = True, db: Session = Depends(get_db)):
-    """Downloads a specific AI Impact Report in PDF format using the Incident ID."""
-    report = db.query(models.ImpactReport).filter(models.ImpactReport.incident_id == incident_id).first()
+def download_report_by_incident(incident_id: int, format: str = "pdf", include_forensic: bool = True, db: Session = Depends(get_db)):
+    """Downloads a specific AI Impact Report in PDF or Word format using the Incident ID."""
+    report = db.query(models.ImpactReport).filter(models.ImpactReport.incident_id == incident_id).order_by(models.ImpactReport.created_at.desc()).first()
     if not report:
         from fastapi import HTTPException
         raise HTTPException(status_code=404, detail="Impact Report not found for this incident")
@@ -1382,6 +1759,24 @@ def download_report_by_incident(incident_id: int, include_forensic: bool = True,
     forensic_content = None
     if include_forensic and report.incident and report.incident.full_analysis:
         forensic_content = report.incident.full_analysis
+
+    if report.brief_data:
+        import threat_brief
+        if format.lower() == "pdf":
+            file_path = os.path.join(tempfile.gettempdir(), f"Threat_Intel_Brief_{report.id}.pdf")
+            threat_brief.generate_threat_intel_pdf(report.brief_data, file_path)
+            return FileResponse(file_path, filename=f"Threat_Intel_Brief_{report.id}.pdf", media_type="application/pdf")
+        elif format.lower() in ["word", "docx"]:
+            file_path = os.path.join(tempfile.gettempdir(), f"Threat_Intel_Brief_{report.id}.docx")
+            threat_brief.generate_threat_intel_docx(report.brief_data, file_path)
+            return FileResponse(file_path, filename=f"Threat_Intel_Brief_{report.id}.docx", media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+    if format.lower() == "pdf":
+        file_path = reporting.generate_single_impact_pdf(report, mitre_mappings, forensic_content=forensic_content)
+        return FileResponse(file_path, filename=f"AI_Impact_Report_{report.id}.pdf", media_type="application/pdf")
+    elif format.lower() in ["word", "docx"]:
+        file_path = reporting.generate_single_impact_docx(report, mitre_mappings, forensic_content=forensic_content)
+        return FileResponse(file_path, filename=f"AI_Impact_Report_{report.id}.docx", media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
     
     file_path = reporting.generate_single_impact_pdf(report, mitre_mappings, forensic_content=forensic_content)
     return FileResponse(file_path, filename=f"AI_Impact_Report_INC_{incident_id}.pdf", media_type="application/pdf")

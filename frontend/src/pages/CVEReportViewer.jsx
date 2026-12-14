@@ -12,6 +12,7 @@ export default function CVEReportViewer({ extractorCveId, setExtractorCveId, isM
     const [error, setError] = useState(null);
     const [expandedProducts, setExpandedProducts] = useState({});
     const [showAdditionalInfo, setShowAdditionalInfo] = useState(false);
+    const [downloadingPdf, setDownloadingPdf] = useState(false);
     
     // History State
     const [history, setHistory] = useState([]);
@@ -104,67 +105,197 @@ export default function CVEReportViewer({ extractorCveId, setExtractorCveId, isM
         XLSX.writeFile(wb, 'All_CVE_History_Reports.xlsx');
     };
 
-    const exportAllToPDF = () => {
-        if (history.length === 0) return;
-        
-        const doc = new jsPDF();
-        
-        history.forEach((h, idx) => {
-            if (idx > 0) doc.addPage();
-            
-            // Header
-            doc.setFontSize(18);
-            doc.text(`CVE Report: ${h.metadata.cve_id}`, 14, 20);
-            
-            doc.setFontSize(12);
-            doc.text(`Title: ${h.vulnerability.title || 'N/A'}`, 14, 30);
-            doc.text(`Assigner: ${h.metadata.assigner || 'N/A'}`, 14, 38);
-            doc.text(`Published: ${h.metadata.date_published?.split('T')[0] || 'N/A'}`, 14, 46);
-            doc.text(`Severity: ${h.scoring.cvss_severity || 'N/A'} (${h.scoring.cvss_score || 'N/A'})`, 14, 54);
-            
-            // Description (wrap text)
-            doc.setFontSize(11);
-            doc.text('Description:', 14, 66);
-            doc.setFontSize(10);
-            const descLines = doc.splitTextToSize(h.vulnerability.description || 'No description available.', 180);
-            doc.text(descLines, 14, 74);
-            
-            // Affected Products Table
-            const startY = 75 + (descLines.length * 4) + 10;
-            
-            const tableData = [];
-            if (h.affected && h.affected.products && h.affected.products.length > 0) {
-                h.affected.products.forEach(p => {
-                    const platforms = (p.platforms || []).join(', ') || 'N/A';
-                    const versions = p.versions?.map(v => `${v.version} to ${v.less_than}`).join('\n') || 'N/A';
-                    tableData.push([p.vendor, p.product, platforms, versions]);
-                });
-                
-                autoTable(doc, {
-                    startY: startY,
-                    head: [['Vendor', 'Product', 'Platforms', 'Versions']],
-                    body: tableData,
-                    theme: 'grid',
-                    styles: { fontSize: 9, cellPadding: 3 },
-                    headStyles: { fillColor: [55, 138, 221] }
-                });
-            } else {
-                doc.text('No specific products listed.', 14, startY + 4);
+    const triggerBlobDownload = (blob, filename) => {
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+    };
+
+    const renderSingleCveToPdf = (doc, r) => {
+        const meta = r.metadata || {};
+        const vuln = r.vulnerability || {};
+        const score = r.scoring || {};
+        const aff = r.affected || {};
+
+        doc.setFontSize(20);
+        doc.text(`CVE Report: ${meta.cve_id || 'Unknown'}`, 14, 20);
+
+        doc.setFontSize(11);
+        doc.text(`Title: ${vuln.title || 'N/A'}`, 14, 30);
+        doc.text(`Assigner: ${meta.assigner || 'N/A'}`, 14, 38);
+        doc.text(`Published: ${meta.date_published?.split('T')[0] || 'N/A'}`, 14, 46);
+        doc.text(`Severity: ${score.cvss_severity || 'N/A'} (Score: ${score.cvss_score || 'N/A'})`, 14, 54);
+        if (score.cvss_vector) {
+            doc.text(`Vector: ${score.cvss_vector}`, 14, 62);
+        }
+
+        doc.setFontSize(12);
+        doc.text('Vulnerability Description:', 14, 74);
+        doc.setFontSize(10);
+        const descText = vuln.description || 'No description available.';
+        const descLines = doc.splitTextToSize(descText, 180);
+        doc.text(descLines, 14, 82);
+
+        const startY = 82 + (descLines.length * 4) + 12;
+
+        const tableData = [];
+        if (aff.products && aff.products.length > 0) {
+            aff.products.forEach(p => {
+                const platforms = (p.platforms || []).join(', ') || 'N/A';
+                const versions = p.versions?.map(v => `${v.version || ''}${v.less_than ? ' to ' + v.less_than : ''}`).join('\n') || 'N/A';
+                tableData.push([p.vendor || 'N/A', p.product || 'N/A', platforms, versions]);
+            });
+
+            const atOptions = {
+                startY: startY,
+                head: [['Vendor', 'Product', 'Platforms', 'Versions']],
+                body: tableData,
+                theme: 'grid',
+                styles: { fontSize: 9, cellPadding: 3 },
+                headStyles: { fillColor: [55, 138, 221] }
+            };
+
+            if (typeof doc.autoTable === 'function') {
+                doc.autoTable(atOptions);
+            } else if (typeof autoTable === 'function') {
+                autoTable(doc, atOptions);
+            } else if (typeof autoTable?.default === 'function') {
+                autoTable.default(doc, atOptions);
             }
-        });
+        }
+    };
+
+    const handleDownloadSpecificCvePdf = async (targetCveId, cveReportObj = null) => {
+        if (!targetCveId) return;
+        setDownloadingPdf(true);
+        try {
+            // 1. Try GET /api/cve/by-cve-id/{cveId}/report
+            let res = await fetch(`${API_BASE}/cve/by-cve-id/${targetCveId}/report`);
+            
+            // 2. If 404/error and we have the report object, try POST /api/cve/download-pdf
+            if (!res.ok && cveReportObj) {
+                res = await fetch(`${API_BASE}/cve/download-pdf`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ cve_id: targetCveId, report: cveReportObj })
+                });
+            }
+
+            if (res.ok) {
+                const blob = await res.blob();
+                triggerBlobDownload(blob, `${targetCveId}_Report.pdf`);
+                return;
+            }
+
+            throw new Error(`Server returned HTTP ${res.status}`);
+        } catch (backendErr) {
+            console.warn("Backend PDF generation fallback to client-side jsPDF:", backendErr);
+            // 3. Resilient client-side jsPDF fallback
+            try {
+                const targetObj = cveReportObj || report;
+                if (!targetObj) throw new Error("No report data available");
+                const doc = new jsPDF();
+                renderSingleCveToPdf(doc, targetObj);
+                doc.save(`${targetCveId}_Report.pdf`);
+            } catch (clientErr) {
+                console.error("Client-side PDF generation error:", clientErr);
+                window.print();
+            }
+        } finally {
+            setDownloadingPdf(false);
+        }
+    };
+
+    const handleExportPDF = () => {
+        const targetId = report?.metadata?.cve_id || cveId;
+        if (targetId) {
+            handleDownloadSpecificCvePdf(targetId, report);
+        } else {
+            window.print();
+        }
+    };
+
+    const exportAllToPDF = () => {
+        if (!history || history.length === 0) return;
         
-        doc.save('All_CVE_History_Reports.pdf');
+        try {
+            const doc = new jsPDF();
+            
+            history.forEach((h, idx) => {
+                if (idx > 0) doc.addPage();
+                
+                const meta = h.metadata || {};
+                const vuln = h.vulnerability || {};
+                const score = h.scoring || {};
+                const aff = h.affected || {};
+                
+                // Header
+                doc.setFontSize(18);
+                doc.text(`CVE Report: ${meta.cve_id || 'N/A'}`, 14, 20);
+                
+                doc.setFontSize(12);
+                doc.text(`Title: ${vuln.title || 'N/A'}`, 14, 30);
+                doc.text(`Assigner: ${meta.assigner || 'N/A'}`, 14, 38);
+                doc.text(`Published: ${meta.date_published?.split('T')[0] || 'N/A'}`, 14, 46);
+                doc.text(`Severity: ${score.cvss_severity || 'N/A'} (${score.cvss_score || 'N/A'})`, 14, 54);
+                
+                // Description (wrap text)
+                doc.setFontSize(11);
+                doc.text('Description:', 14, 66);
+                doc.setFontSize(10);
+                const descText = vuln.description || 'No description available.';
+                const descLines = doc.splitTextToSize(descText, 180);
+                doc.text(descLines, 14, 74);
+                
+                // Affected Products Table
+                const startY = 75 + (descLines.length * 4) + 10;
+                
+                const tableData = [];
+                if (aff.products && aff.products.length > 0) {
+                    aff.products.forEach(p => {
+                        const platforms = (p.platforms || []).join(', ') || 'N/A';
+                        const versions = p.versions?.map(v => `${v.version || ''}${v.less_than ? ' to ' + v.less_than : ''}`).join('\n') || 'N/A';
+                        tableData.push([p.vendor || 'N/A', p.product || 'N/A', platforms, versions]);
+                    });
+                    
+                    const atOptions = {
+                        startY: startY,
+                        head: [['Vendor', 'Product', 'Platforms', 'Versions']],
+                        body: tableData,
+                        theme: 'grid',
+                        styles: { fontSize: 9, cellPadding: 3 },
+                        headStyles: { fillColor: [55, 138, 221] }
+                    };
+
+                    if (typeof doc.autoTable === 'function') {
+                        doc.autoTable(atOptions);
+                    } else if (typeof autoTable === 'function') {
+                        autoTable(doc, atOptions);
+                    } else if (typeof autoTable?.default === 'function') {
+                        autoTable.default(doc, atOptions);
+                    }
+                } else {
+                    doc.text('No specific products listed.', 14, startY + 4);
+                }
+            });
+            
+            doc.save('All_CVE_History_Reports.pdf');
+        } catch (e) {
+            console.error("Failed to export all history to PDF:", e);
+            alert(`Could not export history to PDF: ${e.message}`);
+        }
     };
 
     const loadFromHistory = (historicalReport) => {
         setReport(historicalReport);
-        setCveId(historicalReport.metadata.cve_id);
+        setCveId(historicalReport.metadata?.cve_id || '');
         setExpandedProducts({});
         setError(null);
-    };
-
-    const handleExportPDF = () => {
-        window.print();
     };
 
     const handleExportExcel = () => {
@@ -530,9 +661,18 @@ export default function CVEReportViewer({ extractorCveId, setExtractorCveId, isM
                         <div style={{ position: 'absolute', top: 0, right: 0, display: 'flex', gap: '8px' }}>
                             <button 
                                 onClick={handleExportPDF}
-                                style={{ background: '#f5f5f5', color: '#1a1a1a', border: '1px solid #e5e5e5', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 500 }}
+                                disabled={downloadingPdf}
+                                style={{ background: downloadingPdf ? '#e2e8f0' : 'var(--primary)', color: downloadingPdf ? '#64748b' : '#ffffff', border: 'none', padding: '6px 14px', borderRadius: '6px', cursor: downloadingPdf ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 600, boxShadow: '0 2px 4px rgba(0,0,0,0.1)' }}
                             >
-                                <FileText size={14} /> Save PDF
+                                {downloadingPdf ? <Loader2 className="animate-spin" size={14} /> : <Download size={14} />} 
+                                {downloadingPdf ? 'Downloading PDF...' : 'Download PDF'}
+                            </button>
+                            <button 
+                                onClick={() => window.print()}
+                                style={{ background: '#f5f5f5', color: '#1a1a1a', border: '1px solid #e5e5e5', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 500 }}
+                                title="Print or Save via Browser"
+                            >
+                                <FileText size={14} /> Print
                             </button>
                             <button 
                                 onClick={handleExportExcel}
@@ -834,19 +974,31 @@ export default function CVEReportViewer({ extractorCveId, setExtractorCveId, isM
                                 >
                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                                         <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--primary)', marginBottom: '4px' }}>
-                                            {h.metadata.cve_id}
+                                            {h.metadata?.cve_id || 'Unknown CVE'}
                                         </div>
-                                        {h.scoring.cvss_severity && (
-                                            <div style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '4px', background: h.scoring.cvss_severity === 'CRITICAL' ? '#E24B4A' : h.scoring.cvss_severity === 'HIGH' ? '#D85A30' : h.scoring.cvss_severity === 'MEDIUM' ? '#BA7517' : '#639922', color: '#fff', fontWeight: 600 }}>
-                                                {h.scoring.cvss_severity}
-                                            </div>
-                                        )}
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                            {h.scoring?.cvss_severity && (
+                                                <div style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '4px', background: h.scoring.cvss_severity === 'CRITICAL' ? '#E24B4A' : h.scoring.cvss_severity === 'HIGH' ? '#D85A30' : h.scoring.cvss_severity === 'MEDIUM' ? '#BA7517' : '#639922', color: '#fff', fontWeight: 600 }}>
+                                                    {h.scoring.cvss_severity}
+                                                </div>
+                                            )}
+                                            <button
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    handleDownloadSpecificCvePdf(h.metadata?.cve_id, h);
+                                                }}
+                                                title={`Download ${h.metadata?.cve_id} PDF`}
+                                                style={{ background: 'transparent', border: 'none', color: 'var(--primary)', cursor: 'pointer', padding: '2px', display: 'flex', alignItems: 'center' }}
+                                            >
+                                                <Download size={13} />
+                                            </button>
+                                        </div>
                                     </div>
                                     <div style={{ fontSize: '12px', color: 'var(--text-main)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', opacity: 0.8 }}>
-                                        {h.vulnerability.title || "No Title Available"}
+                                        {h.vulnerability?.title || "No Title Available"}
                                     </div>
                                     <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '6px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                        <span>{h.metadata.date_published?.split('T')[0]}</span>
+                                        <span>{h.metadata?.date_published?.split('T')[0] || 'N/A'}</span>
                                         <ChevronRight size={12} />
                                     </div>
                                 </div>

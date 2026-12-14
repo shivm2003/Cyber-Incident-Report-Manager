@@ -1,4 +1,5 @@
 import requests
+import time
 from typing import Dict, Any, Optional
 import schemas
 
@@ -7,14 +8,17 @@ def fetch_mitre_cve(cve_id: str) -> Optional[Dict[str, Any]]:
     Fetches the raw JSON from the MITRE CVE API for the given CVE-ID.
     """
     url = f"https://cveawg.mitre.org/api/cve/{cve_id}"
-    try:
-        response = requests.get(url, timeout=10)
-        if response.status_code == 200:
-            return response.json()
-        return None
-    except requests.exceptions.RequestException as e:
-        print(f"Error fetching MITRE API for {cve_id}: {e}")
-        return None
+    for attempt in range(3):
+        try:
+            response = requests.get(url, timeout=10)
+            if response.status_code == 200:
+                return response.json()
+            return None
+        except requests.exceptions.RequestException as e:
+            if attempt == 2:
+                print(f"Error fetching MITRE API for {cve_id} after 3 attempts: {e}")
+                return None
+            time.sleep(2 ** attempt)
 
 def parse_mitre_cve_to_report(raw_json: Dict[str, Any]) -> schemas.MitreCVEReport:
     """

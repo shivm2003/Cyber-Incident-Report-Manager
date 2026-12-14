@@ -1,6 +1,7 @@
 import React from 'react';
 import { formatIST, formatISTDate } from '../utils/dateUtils';
-import { Download, FileText } from 'lucide-react';
+import { Download, FileText, FileDown } from 'lucide-react';
+import ThreatIntelBriefView from '../components/ThreatIntelBriefView';
 
 const API_BASE = 'http://localhost:8000/api';
 
@@ -146,13 +147,20 @@ const ImpactReports = ({
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
                   DATE: {formatISTDate(activeReport.created_at)}
                 </div>
-                <div style={{ display: 'flex', gap: '8px', marginTop: '16px', justifyContent: 'flex-end' }}>
+                <div style={{ display: 'flex', gap: '8px', marginTop: '16px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                   <button 
                     className="btn-mini-pdf" 
                     onClick={() => window.open(`${API_BASE}/reports/${activeReport.id}/download/pdf`, '_blank')}
-                    style={{ background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', color: 'var(--text-main)', padding: '6px 12px', borderRadius: '8px', fontSize: '10px', fontWeight: 700, cursor: 'pointer' }}
+                    style={{ background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', color: 'var(--text-main)', padding: '6px 12px', borderRadius: '8px', fontSize: '10px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '5px' }}
                   >
-                    PDF EXPORT
+                    <Download size={12} /> PDF EXPORT
+                  </button>
+                  <button 
+                    className="btn-mini-word" 
+                    onClick={() => window.open(`${API_BASE}/reports/${activeReport.id}/download/word`, '_blank')}
+                    style={{ background: 'rgba(59, 130, 246, 0.1)', border: '1px solid rgba(59, 130, 246, 0.4)', color: '#60a5fa', padding: '6px 12px', borderRadius: '8px', fontSize: '10px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '5px' }}
+                  >
+                    <FileDown size={12} /> WORD EXPORT (.DOCX)
                   </button>
                   <button className="btn-primary" style={{ padding: '6px 12px', fontSize: '10px', borderRadius: '8px', boxShadow: 'none' }} onClick={() => handlePublishReport(activeReport.id)}>PUBLISH</button>
                   <button className="btn-danger" style={{ padding: '6px 12px', fontSize: '10px', borderRadius: '8px' }} onClick={() => handleDeleteReport(activeReport.id)}>DELETE</button>
@@ -162,6 +170,10 @@ const ImpactReports = ({
 
             {/* Document Body */}
             <div className="report-body" style={{ lineHeight: '1.6', fontSize: '14px' }}>
+              {activeReport.brief_data ? (
+                <ThreatIntelBriefView briefData={activeReport.brief_data} />
+              ) : (
+                <>
               
               {/* Executive Summary */}
               <section style={{ marginBottom: '32px' }}>
@@ -317,6 +329,8 @@ const ImpactReports = ({
                     {activeReport.incident.crawled_content}
                   </div>
                 </section>
+              )}
+                </>
               )}
             </div>
             
